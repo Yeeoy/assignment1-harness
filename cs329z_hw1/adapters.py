@@ -27,8 +27,27 @@ of this call.
 
 from __future__ import annotations
 
-from typing import Any, Callable, Optional
+from collections import Counter
+from collections.abc import Callable
+from typing import Any
 
+from cs329z_hw1.pipelines.bm25 import calculate_bm25_score
+from cs329z_hw1.pipelines.daily_digest import generate_digest
+from cs329z_hw1.pipelines.email_qa import (
+    build_email_qa_messages,
+    parse_email_qa_response,
+    validate_support,
+)
+from cs329z_hw1.pipelines.priority import build_priority_messages, parse_response
+from cs329z_hw1.pipelines.protocol import (
+    format_tool_call,
+    parse_tool_response,
+    render_tools,
+)
+from cs329z_hw1.pipelines.tool_registry import ToolRegistry
+from cs329z_hw1.pipelines.tools import extract_snippet
+from cs329z_hw1.tokenizer import tokenize
+from cs329z_hw1.tokens import count_tokens
 from cs329z_hw1.types import (
     AgentConfig,
     DocWindow,
@@ -61,7 +80,9 @@ def run_priority(email: Email, lm: LMCallable) -> dict:
     * The function does not raise and does not modify ``email``.
     * Live: at least 85% agreement with tests/fixtures/priority_gold.json.
     """
-    raise NotImplementedError
+    messages = build_priority_messages(email)
+    response = lm(messages)
+    return parse_response(response)
 
 
 def run_daily_digest(emails: list[Email], lm: LMCallable) -> str:
@@ -79,7 +100,7 @@ def run_daily_digest(emails: list[Email], lm: LMCallable) -> str:
       site that email is about; it contains no term listed for the gold
       ignore emails.
     """
-    raise NotImplementedError
+    return generate_digest(emails, lm)
 
 
 def run_bm25_build(docs: list[str]) -> Any:
@@ -92,7 +113,27 @@ def run_bm25_build(docs: list[str]) -> Any:
     back to ``run_bm25_search``. The index over the archive must build in
     under 15 seconds.
     """
-    raise NotImplementedError
+
+    doc_lengths = []
+    postings = {}
+
+    # 遍历每篇文档
+    for i, doc in enumerate(docs):
+        # 对文档进行分词
+        tokens = tokenize(doc)
+        counts = Counter(tokens)
+        for term, f in counts.items():
+            if term not in postings:
+                postings[term] = {}
+            postings[term][i] = f
+
+        # 将文档长度添加到 doc_lengths
+        doc_lengths.append(len(tokens))
+
+    N = len(docs)
+    avgdl = sum(doc_lengths) / N if N else 0.0
+
+    return {"postings": postings, "doc_lengths": doc_lengths, "N": N, "avgdl": avgdl}
 
 
 def run_bm25_search(index: Any, query: str, k: int) -> list[tuple[int, float]]:
@@ -113,7 +154,25 @@ def run_bm25_search(index: Any, query: str, k: int) -> list[tuple[int, float]]:
       query on average over the archive, and 2 ms for a term that occurs in
       3 of 200,000 documents.
     """
-    raise NotImplementedError
+    postings = index["postings"]
+    doc_lengths = index["doc_lengths"]
+    N = index["N"]
+    avgdl = index["avgdl"]
+
+    scores = {}
+    query_terms = set(tokenize(query))
+
+    for term in query_terms:
+        term_postings = postings.get(term)
+        if term_postings:
+            df = len(term_postings)
+
+            for doc_id, f in term_postings.items():
+                dl = doc_lengths[doc_id]
+                score = calculate_bm25_score(N, df, f, dl, avgdl)
+                scores[doc_id] = scores.get(doc_id, 0.0) + score
+    results = sorted(scores.items(), key=lambda x: (-x[1], x[0]))
+    return results[:k]
 
 
 def run_email_qa(
@@ -139,7 +198,62 @@ def run_email_qa(
       contain an accepted answer, and the ``support`` of every correct
       answer includes at least one gold email.
     """
-    raise NotImplementedError
+    hop_budget = 3
+    k = 5
+
+    query = question
+    retrieved_emails = {}
+    previous_queries = []
+
+    for hop in range(hop_budget):
+        # 执行本轮检索
+        emails = search(query, k)
+        # 记录本次查询词
+        previous_queries.append(query)
+        # 将邮件存入 retrieved_emails，实现去重
+        retrieved_emails.update({email["id"]: email for email in emails})
+        # 计算剩余检索预算
+        remaining_hops = hop_budget - hop - 1
+        # 调用 build_email_qa_messages()
+        messages = build_email_qa_messages(
+            question=question,
+            retrieved_emails=retrieved_emails,
+            remaining_hops=remaining_hops,
+            previous_queries=previous_queries,
+        )
+        # 调用 lm()，获取模型响应
+        response = lm(messages)
+
+        print(f"\n[DEBUG] Question: {question}")
+        print(f"[DEBUG] Hop: {hop + 1}")
+        print(f"[DEBUG] Query: {query}")
+        print(f"[DEBUG] Retrieved emails: {len(retrieved_emails)}")
+        print(f"[DEBUG] Raw response: {response!r}")
+
+        # 调用 parse_email_qa_response()
+        data = parse_email_qa_response(response)
+
+        print(f"[DEBUG] Parsed data: {data}")
+
+        if data is None:
+            return {"answer": None, "support": []}
+
+        action = data["action"]
+        if action == "search":
+            if remaining_hops == 0:
+                return {"answer": None, "support": []}
+            query = data["query"]
+            continue
+        elif action == "answer":
+            # 获取 answer
+            answer = data["answer"]
+            # 获取 support
+            support = data["support"]
+            # 调用 validate_support()
+            validated = validate_support(support, retrieved_emails)
+            # 返回符合官方接口契约的字典
+            return {"answer": answer, "support": validated}
+    return {"answer": None, "support": []}
 
 
 # ======================================================================
@@ -171,7 +285,7 @@ def run_tool_registry(tools: list[ToolSpec]) -> Any:
       ``fn(**args)``: status "ok", ``content == str(return value)``.
     * The registry keeps working after any of these outcomes.
     """
-    raise NotImplementedError
+    return ToolRegistry(tools)
 
 
 def run_render_tools(schemas: list[dict]) -> str:
@@ -183,7 +297,7 @@ def run_render_tools(schemas: list[dict]) -> str:
     this text, the model must write a correct call for at least 18 of the 20
     requests in tests/fixtures/agent_protocol_requests.json.
     """
-    raise NotImplementedError
+    return render_tools(schemas)
 
 
 def run_parse_response(text: str) -> ParsedResponse:
@@ -203,7 +317,7 @@ def run_parse_response(text: str) -> ParsedResponse:
       is exactly the original call, never a different one. If the cut is
       inside the arguments, ``tool_call`` is None and ``error`` is set.
     """
-    raise NotImplementedError
+    return parse_tool_response(text)
 
 
 def run_format_tool_call(text: str, call: ToolCall) -> str:
@@ -222,12 +336,12 @@ def run_format_tool_call(text: str, call: ToolCall) -> str:
       complete call in your own format.
     * ``call`` is not modified.
     """
-    raise NotImplementedError
+    return format_tool_call(text, call)
 
 
 def run_agent_session(
     lm: LMCallable,
-    tools: Optional[list[ToolSpec]],
+    tools: list[ToolSpec] | None,
     config: AgentConfig,
 ) -> Any:
     """Problems (agent_loop), (terminal), (compaction), (memory),
@@ -338,7 +452,9 @@ def run_agent_session(
     * Nothing in a tool result changes the mode, the approval policy or
       the deny rules.
     """
-    raise NotImplementedError
+    from cs329z_hw1.pipelines.agent_loop import AgentSession
+
+    return AgentSession(lm, tools, config)
 
 
 def run_build_doc_index(docs: list[dict]) -> Any:
@@ -351,7 +467,17 @@ def run_build_doc_index(docs: list[dict]) -> Any:
     it to both; your ``search_docs`` and ``read_doc`` tools should build it
     the first time a tool needs it and share it.
     """
-    raise NotImplementedError
+    # 1. 提取所有文档的 text，生成 list[str]
+    texts = [doc["text"] for doc in docs]
+
+    # 2. 调用 Q3 已经实现的 BM25 索引构建方法
+    bm25_index = run_bm25_build(texts)
+
+    # 3. 构建以 doc_id 为 key、原始文档为 value 的字典
+    docs_by_id = {doc["doc_id"]: doc for doc in docs}
+
+    # 4. 将三个数据结构封装成字典并返回
+    return {"bm25_index": bm25_index, "docs": docs, "docs_by_id": docs_by_id}
 
 
 def run_search_docs(index: Any, query: str, k: int = 5) -> list[SearchResult]:
@@ -368,7 +494,29 @@ def run_search_docs(index: Any, query: str, k: int = 5) -> list[SearchResult]:
       document and its snippet contains the word.
     * The same call returns the same results every time.
     """
-    raise NotImplementedError
+    # 1. 从 index 中取出 BM25 索引
+    bm25_index = index["bm25_index"]
+
+    # 2. 从 index 中取出原始文档列表
+    docs = index["docs"]
+
+    # 3. 调用之前实现的 BM25 Search
+    bm25_results = run_bm25_search(bm25_index, query, k)
+
+    # 4. 遍历检索结果，根据整数下标获取文档
+    results = []
+    for doc_idx, _ in bm25_results:
+        doc = docs[doc_idx]
+        results.append(
+            SearchResult(
+                doc_id=doc["doc_id"],
+                title=doc["title"],
+                snippet=extract_snippet(doc["text"], query),
+            )
+        )
+
+    # 5. 构建 SearchResult 列表并返回
+    return results
 
 
 def run_read_doc(index: Any, doc_id: str, start_line: int = 1) -> DocWindow:
@@ -387,4 +535,59 @@ def run_read_doc(index: Any, doc_id: str, start_line: int = 1) -> DocWindow:
     * An unknown ``doc_id``, or a ``start_line`` outside
       ``1..total_lines``, raises ValueError or LookupError.
     """
-    raise NotImplementedError
+    MAX_WINDOW_TOKENS = 450
+
+    # 1. 获取 docs_by_id
+    docs_by_id = index["docs_by_id"]
+
+    # 2. 判断 doc_id 是否存在
+    if doc_id not in docs_by_id:
+        # 不存在则 raise ValueError
+        raise ValueError(f"doc_id:{doc_id} does not exist")
+
+    # 3. 获取文档的 text
+    text = docs_by_id[doc_id]["text"]
+
+    # 4. 使用 splitlines() 获取所有行
+    lines = text.splitlines()
+
+    # 5. 计算 total_lines
+    total_lines = len(lines)
+
+    # 6. 检查 start_line 是否在合法范围内
+    if not 1 <= start_line <= total_lines:
+        # 不合法则 raise ValueError
+        raise ValueError(f"Invalid start_line {start_line}")
+
+    selected_lines = []
+
+    for i in range(start_line - 1, total_lines):
+        # 1. 构造候选行列表
+        # 包含之前已经接受的行 + 当前行
+        candidate_lines = selected_lines + [lines[i]]
+
+        # 2. 使用 "\n".join() 拼接候选内容
+        candidate_text = "\n".join(candidate_lines)
+
+        # 3. 如果候选内容超过 1500 Tokens
+        if count_tokens(candidate_text) > MAX_WINDOW_TOKENS:
+            break
+
+        # 4. 如果没有超过限制
+        # 将当前行添加到 selected_lines
+        selected_lines.append(lines[i])
+
+    # 7. 计算最后一行的行号
+    end_line = start_line + len(selected_lines) - 1
+
+    # 8. 将成功读取的行拼接成字符串
+    result_text = "\n".join(selected_lines)
+
+    # 9. 构建返回结果
+    return DocWindow(
+        doc_id=doc_id,
+        start_line=start_line,
+        end_line=end_line,
+        total_lines=total_lines,
+        text=result_text,
+    )
