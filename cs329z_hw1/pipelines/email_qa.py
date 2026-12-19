@@ -93,8 +93,10 @@ def parse_email_qa_response(response: str) -> dict | None:
             if "answer" not in data:
                 return None
             answer = data.get("answer")
-            if answer is not None and (not isinstance(answer, str) or not answer.strip()):
-                    return None
+            if answer is not None and (
+                not isinstance(answer, str) or not answer.strip()
+            ):
+                return None
             if not isinstance(data.get("support"), list):
                 return None
         else:

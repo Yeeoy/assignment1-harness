@@ -49,10 +49,3 @@ def extract_snippet(text: str, query: str, max_tokens: int = 80) -> str:
         snippet = " ".join(words[start:end])
 
     return snippet
-
-
-print(
-    extract_snippet(
-        "Password policy requires a minimum password length.", "password length"
-    )
-)

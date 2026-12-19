@@ -1,5 +1,6 @@
 from typing import Any, Literal
 
+from cs329z_hw1 import sandbox
 from cs329z_hw1.adapters import run_build_doc_index, run_read_doc, run_search_docs
 from cs329z_hw1.cardinal import CARDINAL_TOOLS, cardinal_spec
 from cs329z_hw1.data import load_docs
@@ -7,7 +8,7 @@ from cs329z_hw1.llm import OutputTruncated
 from cs329z_hw1.pipelines.protocol import parse_tool_response, render_tools
 from cs329z_hw1.pipelines.tool_registry import ToolRegistry
 from cs329z_hw1.tokens import count_message_tokens, count_tokens
-from cs329z_hw1.types import AgentConfig, AgentResult, LMCallable, ToolSpec
+from cs329z_hw1.types import AgentConfig, AgentResult, LMCallable, ToolResult, ToolSpec
 
 
 class AgentSession:
@@ -38,6 +39,7 @@ class AgentSession:
         tool_functions = {
             "search_docs": self.search_docs,
             "read_doc": self.read_doc,
+            "run_terminal": self.run_terminal,
         }
 
         tool_descriptions = {
@@ -50,6 +52,13 @@ class AgentSession:
                 "Return up to 1500 tokens of original text with line numbers "
                 "indicating the window boundaries. "
                 "Continue reading from end_line + 1 if needed."
+            ),
+            "run_terminal": (
+                "Execute shell commands in the sandbox workspace. "
+                "Use Python to analyze emails.jsonl for exact counting, "
+                "filtering, sorting, aggregation, and data analysis. "
+                "Return stdout, stderr, exit code, and failure reason. "
+                "Large outputs may be truncated."
             ),
         }
 
@@ -213,3 +222,54 @@ class AgentSession:
     def read_doc(self, doc_id: str, start_line: int = 1):
         index = self.get_doc_index()
         return run_read_doc(index, doc_id, start_line)
+
+    def truncate_terminal_output(self, content: str, max_tokens: int = 1000) -> str:
+        # 1. 判断是否需要裁剪
+        if count_tokens(content) <= max_tokens:
+            return content
+
+        # 2. 计算最大字符数量
+        max_chars = max_tokens * 4
+
+        # 3. 定义省略标记，计算可用字符数量
+        marker = "\n...[output truncated]...\n"
+        available_chars = max_chars - len(marker)
+
+        if available_chars <= 0:
+            return content[:max_chars]
+
+        # 4. 分配头部和尾部的长度
+        head_size = available_chars // 2
+        tail_size = -(available_chars - head_size)
+
+        result = content[:head_size] + marker + content[tail_size:]
+
+        # 5. 使用切片拼接并返回
+        return result
+
+    def run_terminal(self, cmd: str):
+        # 调用 sandbox.run_terminal()
+        terminal_result = sandbox.run_terminal(
+            cmd=cmd,
+            workspace=self.config.workspace,
+            timeout=self.config.terminal_timeout,
+        )
+        # 判断 status
+        status = "ok"
+
+        if (
+            terminal_result.timed_out
+            or terminal_result.rejected
+            or terminal_result.exit_code != 0
+        ):
+            status = "tool_error"
+
+        # 构建 content （stdout stderr exit_code reason）
+        stdout = self.truncate_terminal_output(terminal_result.stdout)
+        stderr = terminal_result.stderr
+        exit_code = terminal_result.exit_code
+        reason = terminal_result.reason
+
+        content = f"stdout: {stdout}\nstderr: {stderr}\n exit_code: {exit_code}\n reason:{reason}"
+
+        return ToolResult(status=status, content=content)

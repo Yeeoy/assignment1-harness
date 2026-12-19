@@ -77,6 +77,10 @@ Tools:
 - Use search_docs to find relevant company documents.
 - Use read_doc when snippets do not provide enough
   information to answer the question.
+- Use run_terminal for exact computations, counting,
+  aggregation, filtering, and analysis of the email archive.
+- The terminal workspace contains emails.jsonl.
+- Use Python to parse JSON records and compute exact results.
 - Check for newer policies or amendments when relevant.
 
 Rules:

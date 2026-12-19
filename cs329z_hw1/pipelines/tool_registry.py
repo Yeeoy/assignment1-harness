@@ -39,6 +39,9 @@ class ToolRegistry:
         tool = self.tools[name]
         try:
             fn = tool.fn
-            return ToolResult(status="ok", content=str(fn(**args)))
+            result = fn(**args)
+            if isinstance(result, ToolResult):
+                return result
+            return ToolResult(status="ok", content=str(result))
         except Exception as e:
             return ToolResult(status="tool_error", content=str(e))
