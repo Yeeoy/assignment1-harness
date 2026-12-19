@@ -1,7 +1,12 @@
 import json
 from json import JSONDecodeError
 
-from cs329z_hw1.pipelines.prompts import agent_instructions, tool_call_instruction
+from cs329z_hw1.pipelines.prompts import (
+    base_agent_instructions,
+    doc_tool_instructions,
+    terminal_instructions,
+    tool_call_instruction,
+)
 from cs329z_hw1.types import ParsedResponse, ToolCall
 
 
@@ -36,10 +41,29 @@ def _render_tool(schema: dict) -> str:
 
 
 def render_tools(schemas: list[dict]) -> str:
-    parts = [agent_instructions.strip(), "AVAILABLE TOOLS:"]
+    parts = [render_agent_instructions(schemas), "AVAILABLE TOOLS:"]
     for schema in schemas:
         parts.append(_render_tool(schema))
     parts.append(tool_call_instruction.strip())
+    return "\n\n".join(parts)
+
+
+def render_agent_instructions(schemas: list[dict]) -> str:
+    # 1. 获取所有已注册的工具名称
+    names = {schema.get("name", "") for schema in schemas}
+
+    # 2. 添加通用 Agent Instructions
+    parts = [base_agent_instructions.strip()]
+
+    # 3. 如果注册了文档工具，添加文档检索规则
+    if "search_docs" in names or "read_doc" in names:
+        parts.append(doc_tool_instructions.strip())
+
+    # 4. 如果注册了终端工具，添加终端使用规则
+    if "run_terminal" in names:
+        parts.append(terminal_instructions.strip())
+
+    # 5. 拼接并返回
     return "\n\n".join(parts)
 
 

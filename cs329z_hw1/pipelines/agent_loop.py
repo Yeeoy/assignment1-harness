@@ -1,3 +1,4 @@
+import json
 from typing import Any, Literal
 
 from cs329z_hw1 import sandbox
@@ -31,7 +32,8 @@ class AgentSession:
         raise NotImplementedError("Tool not implemented yet")
 
     def get_all_cardinal_tools(
-        self, CARDINAL_TOOLS: dict[str, dict[str, Any]]
+        self,
+        CARDINAL_TOOLS: dict[str, dict[str, Any]],
     ) -> list[ToolSpec]:
 
         all_cardinal_tools = []
@@ -74,7 +76,8 @@ class AgentSession:
         return all_cardinal_tools
 
     def send(self, user_message: str) -> AgentResult:
-        self.messages.append({"role": "user", "content": user_message})
+        user_message_dict = {"role": "user", "content": user_message}
+        self.messages.append(user_message_dict)
         self.transcript.append({"type": "user", "content": user_message})
 
         consecutive_malformed_count = 0
@@ -88,6 +91,7 @@ class AgentSession:
                     status="token_budget",
                     transcript=self.transcript.copy(),
                 )
+            self.compact_context(user_message_dict)
             input_tokens = count_message_tokens(self.messages)
             tokens_used += input_tokens
 
@@ -273,3 +277,116 @@ class AgentSession:
         content = f"stdout: {stdout}\nstderr: {stderr}\n exit_code: {exit_code}\n reason:{reason}"
 
         return ToolResult(status=status, content=content)
+
+    def summarize_history(self, history_messages: list[dict]) -> str:
+        if not history_messages:
+            return ""
+
+        # 1. 选择用于生成摘要的模型
+        summarize_llm = (
+            self.config.aux_lm if self.config.aux_lm is not None else self.lm
+        )
+
+        # 2. 将历史消息转换为文本
+        history_text = json.dumps(history_messages)
+
+        # 3. 构建摘要 Prompt
+        summarize_prompt = f"""
+        Due to context length limitations, historical messages must be compressed into summaries, retaining user constraints, important facts, numbers, dates, task progress, and tool discoveries, while deleting unnecessary details.
+        Preserve important information from previous summaries. 
+        Preserve exact numbers, dates, names, and user constraints.
+        Do not invent information.
+        Return only a concise summary.
+        
+        {history_text}
+        """
+        messages = [{"role": "user", "content": summarize_prompt}]
+
+        # 4. 调用模型并返回摘要
+        summarize = summarize_llm(messages)
+        return summarize
+
+    def compact_context(self, current_user_message: dict) -> None:
+        # 1. 获取上下文预算
+        budget = self.config.context_budget
+
+        # 2. 计算当前 messages 的 Token 数
+        current_tokens = count_message_tokens(self.messages)
+
+        # 3. 如果没有超过预算，直接 return
+        if current_tokens <= budget:
+            return
+
+        # 4. 获取 system message
+        system_message = self.messages[:1]
+
+        # 5. 遍历 self.messages，定位当前用户消息的下标
+        for idx, message in enumerate(self.messages):
+            if message is current_user_message:
+                cur_idx = idx
+                break
+        else:
+            raise ValueError("Current user message not found.")
+
+        # 6. 根据下标提取历史消息
+        history_messages = self.messages[1:cur_idx]
+
+        # 7. 根据下标提取当前任务的所有消息
+        current_turn_messages = self.messages[cur_idx:]
+
+        # 8. 调用 summarize_history() 生成历史摘要
+        summarize = self.summarize_history(history_messages)
+
+        # 9. 将摘要包装为一条 message
+        summarize_message = []
+        if summarize:
+            summarize_message.append(
+                {
+                    "role": "user",
+                    "content": f"Summary of earlier conversation:\n{summarize}",
+                }
+            )
+
+        # 10. 重新组装 self.messages
+        self.messages = system_message + summarize_message + current_turn_messages
+
+        while count_message_tokens(self.messages) > budget:
+            # 11. 计算压缩后的 Token 数
+            current_tokens_after_compressed = count_message_tokens(self.messages)
+
+            # 12. 如果仍然超出预算，计算超出的 Token 数
+            exceeded_tokens = max(
+                0, current_tokens_after_compressed - self.config.context_budget
+            )
+
+            if exceeded_tokens == 0:
+                return
+
+            # 13. 在当前任务中找到可裁剪的消息
+            current_user_idx = len(system_message) + len(summarize_message)
+
+            max_idx = None
+            max_tokens = 0
+
+            for idx in range(current_user_idx + 1, len(self.messages)):
+                cur_tokens = count_tokens(self.messages[idx]["content"])
+                if cur_tokens > max_tokens:
+                    max_tokens = cur_tokens
+                    max_idx = idx
+
+            if max_idx is None and summarize_message:
+                max_idx = 1
+                max_tokens = count_tokens(self.messages[1]["content"])
+
+            # 14. 计算该消息裁剪后允许保留的 Token 数
+            target_tokens = max(0, max_tokens - exceeded_tokens)
+
+            # 15. 裁剪消息并重新检查总 Token 数
+            if max_idx is not None:
+                truncated_content = self.truncate_terminal_output(
+                    self.messages[max_idx]["content"], target_tokens
+                )
+                self.messages[max_idx] = {
+                    "role": self.messages[max_idx]["role"],
+                    "content": truncated_content,
+                }

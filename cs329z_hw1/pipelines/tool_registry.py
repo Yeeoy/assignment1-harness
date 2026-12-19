@@ -43,5 +43,5 @@ class ToolRegistry:
             if isinstance(result, ToolResult):
                 return result
             return ToolResult(status="ok", content=str(result))
-        except Exception as e:
+        except Exception as e:  # noqa
             return ToolResult(status="tool_error", content=str(e))
